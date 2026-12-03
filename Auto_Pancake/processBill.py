@@ -57,9 +57,9 @@ def _lookup_customer_uuid(bill_id):
     return (full.get("customer") or {}).get("id") if full else None
 
 
-def fetch_recipient_psid(bill_pancake):
-    """Call Pancake's conversation messages endpoint to get the real FB PSID (global_id).
-    Returns None on error."""
+def fetch_recipient_info(bill_pancake):
+    """Call Pancake's conversation messages endpoint to get the real FB id (global_id)
+    and the customer's FB display name. Returns (psid, name); either may be None."""
     page_id = _get_page_id(bill_pancake)
     conv_id = bill_pancake.get("conversation_id")
     customer_uuid = (bill_pancake.get("customer") or {}).get("id")
@@ -68,7 +68,7 @@ def fetch_recipient_psid(bill_pancake):
         customer_uuid = _lookup_customer_uuid(bill_pancake.get("id"))
     if not (page_id and conv_id and customer_uuid):
         print(f"[PSID] Missing required fields for {bill_pancake.get('id')}: page={bool(page_id)} conv={bool(conv_id)} cust={bool(customer_uuid)}")
-        return None
+        return None, None
     url = (
         f"https://pancake.vn/api/v1/pages/{page_id}/conversations/{conv_id}/messages"
         f"?access_token={PANCAKE_ACCESS_TOKEN}&customer_id={customer_uuid}&limit=1"
@@ -77,15 +77,21 @@ def fetch_recipient_psid(bill_pancake):
         resp = requests.get(url, timeout=10)
         if resp.status_code != 200:
             print(f"[PSID] Fetch failed {bill_pancake['id']}: HTTP {resp.status_code} body={resp.text[:200]}")
-            return None
+            return None, None
         data = resp.json()
-        psid = data.get("global_id")
-        if not psid and data.get("customers"):
-            psid = data["customers"][0].get("global_id")
-        return psid
+        customer = (data.get("customers") or [{}])[0]
+        psid = data.get("global_id") or customer.get("global_id")
+        # Tên FB của khách — dùng để extension tra global id khi Pancake không có
+        name = (data.get("conv_from") or {}).get("name") or customer.get("name")
+        return psid, name
     except Exception as e:
         print(f"[PSID] Fetch error {bill_pancake['id']}: {e}")
-        return None
+        return None, None
+
+
+def fetch_recipient_psid(bill_pancake):
+    """Backward-compatible wrapper: only the global_id."""
+    return fetch_recipient_info(bill_pancake)[0]
 
 # --- Extension fallback queue ---
 
@@ -146,14 +152,18 @@ async def _ext_worker_loop():
 
         print(f"[EXT-Q] Processing {bill_pancake['id']} (page={page_id})")
 
-        # Pre-fetch real PSID from Pancake POS. Không có → SKIP (extension fallback sẽ sai PSID).
+        # Pre-fetch real PSID from Pancake POS. Không có → extension tra theo tên khách
+        # (chỉ gửi khi khớp duy nhất). Không có cả tên → SKIP.
         loop = asyncio.get_running_loop()
-        recipient_psid = await loop.run_in_executor(None, fetch_recipient_psid, bill_pancake)
-        if not recipient_psid:
-            print(f"[EXT-Q] Skip {bill_pancake['id']} — Pancake POS không có PSID (global_id=None)")
+        recipient_psid, customer_name = await loop.run_in_executor(None, fetch_recipient_info, bill_pancake)
+        if not recipient_psid and not customer_name:
+            print(f"[EXT-Q] Skip {bill_pancake['id']} — Pancake không có global_id lẫn tên khách")
             queue.task_done()
             continue
-        print(f"[EXT-Q] {bill_pancake['id']} PSID={recipient_psid}")
+        if recipient_psid:
+            print(f"[EXT-Q] {bill_pancake['id']} PSID={recipient_psid}")
+        else:
+            print(f"[EXT-Q] {bill_pancake['id']} no global_id → resolve by name \"{customer_name}\"")
 
         blocked_this_page = False
         for attempt in range(3):
@@ -164,11 +174,12 @@ async def _ext_worker_loop():
                     image_path=bill_file,
                     page_id=page_id,
                     recipient_psid=recipient_psid,
+                    customer_name=None if recipient_psid else customer_name,
                     bill_id=bill_pancake["id"],
                     server_url=WS_SERVER_URL,
                 )
                 if isinstance(result, dict) and result.get("success"):
-                    print(f"[EXT-Q] Success: {bill_pancake['id']}")
+                    print(f"[EXT-Q] Success: {bill_pancake['id']} recipient={result.get('recipient_id')}")
                     _cleanup_and_update(bill_pancake, bill_file, ship_fee)
                     break
                 print(f"[EXT-Q] Attempt {attempt + 1} failed: {bill_pancake['id']}")

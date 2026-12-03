@@ -884,7 +884,56 @@ async function sendMessage(recipientId, text, attachmentId, pageId) {
 
 // ── Main send handler ──────────────────────────────────────────────────────────
 
-async function handleSendMessage({ conversation_id, message, image_base64, page_id, recipient_psid }) {
+// ── Resolve global user id by customer name (Pancake's getUserInboxByName) ─────
+// Khi Pancake POS không có global_id: search inbox của page theo tên khách, lấy
+// target_id của PageCommItem Messenger. CHỈ nhận khi có đúng 1 khách trùng tên
+// tuyệt đối với đúng 1 target_id — mơ hồ (0 hoặc ≥2) thì trả null để không gửi nhầm người.
+
+const CUSTOMER_SEARCH_QUERY = "BizInboxCustomerRelaySearchSourceQuery";
+const CUSTOMER_SEARCH_DOC_ID_FALLBACK = "28811687015097712";   // bắt từ Business Suite 2026-12-03
+const _globalIdByNameCache = {};
+
+function _normName(s) {
+  return String(s || "").normalize("NFC").replace(/\s+/g, " ").trim().toLowerCase();
+}
+
+async function resolveGlobalIdByName(customerName, pageId) {
+  const cacheKey = `${pageId}|${_normName(customerName)}`;
+  if (_globalIdByNameCache[cacheKey]) return _globalIdByNameCache[cacheKey];
+
+  const docId = _docIds[CUSTOMER_SEARCH_QUERY] || CUSTOMER_SEARCH_DOC_ID_FALLBACK;
+  const vars = { pageID: pageId, count: 5, cursor: null, searchTerm: customerName, channel: "MESSENGER", selectedIgAssetId: null };
+  const text = await _callGraphQL(CUSTOMER_SEARCH_QUERY, docId, vars, pageId);
+  let json;
+  try {
+    json = JSON.parse(text.replace(/^for\s*\(;;\);/, ""));
+  } catch (_) {
+    console.warn(`[AutoBill:bg] Customer search: non-JSON response: ${text.slice(0, 200)}`);
+    return null;
+  }
+  if (json.errors) {
+    console.warn(`[AutoBill:bg] Customer search errors (doc_id=${docId}): ${JSON.stringify(json.errors).slice(0, 300)}`);
+    return null;
+  }
+
+  const edges = json?.data?.page?.page_unified_customer_search?.edges || [];
+  const want = _normName(customerName);
+  const targetIds = new Set();
+  for (const e of edges) {
+    if (_normName(e?.node?.name) !== want) continue;
+    for (const c of e?.node?.unified_contact_comms_facebook?.edges || []) {
+      if (c?.node?.target_id) targetIds.add(String(c.node.target_id));
+    }
+  }
+  console.log(`[AutoBill:bg] Customer search "${customerName}" page=${pageId}: ${edges.length} result(s), exact-name target_ids=[${[...targetIds].join(",")}]`);
+  if (targetIds.size !== 1) return null;
+
+  const id = [...targetIds][0];
+  _globalIdByNameCache[cacheKey] = id;
+  return id;
+}
+
+async function handleSendMessage({ conversation_id, message, image_base64, page_id, recipient_psid, customer_name }) {
   _recordSeenPageId(page_id);   // fire-and-forget, để lần sau tự warmup
 
   // Pancake official getErrorHandler: các error code này → restartInbox (refresh context + retry).
@@ -900,17 +949,29 @@ async function handleSendMessage({ conversation_id, message, image_base64, page_
     try {
       await ensureFbContext(page_id, /* forceRefresh */ attempt > 0);
       // Python đã fetch PSID từ Pancake POS (field global_id) → dùng thẳng.
-      // Nếu không có, fallback về logic resolve cũ (thường fail vì FB đã đổi query).
+      // Nếu không có → tra theo tên khách trong inbox của page (khớp duy nhất mới gửi).
+      // Không dùng resolveRecipientId (đoán từ HTML) vì có thể chọn nhầm người.
       let recipientId;
       if (recipient_psid) {
         console.log(`[AutoBill:bg] Using provided PSID from Pancake: ${recipient_psid}`);
         recipientId = recipient_psid;
+      } else if (customer_name) {
+        recipientId = await resolveGlobalIdByName(customer_name, page_id);
+        if (!recipientId) {
+          const err = new Error(`Cannot resolve recipient by name "${customer_name}" (0 or multiple matches)`);
+          err.permanent = true;
+          throw err;
+        }
+        console.log(`[AutoBill:bg] Resolved by name: "${customer_name}" → ${recipientId}`);
       } else {
-        recipientId = await resolveRecipientId(conversation_id, page_id);
+        const err = new Error("No recipient_psid or customer_name provided");
+        err.permanent = true;
+        throw err;
       }
       let attachmentId = null;
       if (image_base64) attachmentId = await uploadImage(image_base64, page_id);
-      return await sendMessage(recipientId, message, attachmentId, page_id);
+      const res = await sendMessage(recipientId, message, attachmentId, page_id);
+      return { ...res, recipient_id: recipientId };
     } catch (e) {
       // Không retry nếu FB trả HTML (session/checkpoint/block) hoặc error đã đánh dấu permanent
       if (e.permanent || e.htmlResponse) {
@@ -1019,4 +1080,4 @@ chrome.alarms.onAlarm.addListener((alarm) => {
 });
 
 ensureOffscreen();
-console.log("[AutoBill:bg] Service worker started v5.8.4");
+console.log("[AutoBill:bg] Service worker started v5.8.9");

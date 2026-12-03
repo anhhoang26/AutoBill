@@ -68,6 +68,7 @@ async def _handle_py_client(websocket, first_msg):
         image_base64=first_msg.get("image_base64"),
         page_id=first_msg.get("page_id"),
         recipient_psid=first_msg.get("recipient_psid"),
+        customer_name=first_msg.get("customer_name"),
         timeout=first_msg.get("timeout", 30),
     )
     if result.get("success"):
@@ -137,6 +138,7 @@ async def send_message_to_extension(
     image_base64: str | None = None,
     page_id: str | None = None,
     recipient_psid: str | None = None,
+    customer_name: str | None = None,
     timeout: int = 30,
 ) -> dict:
     if not _extension:
@@ -153,6 +155,8 @@ async def send_message_to_extension(
         command["page_id"] = page_id
     if recipient_psid:
         command["recipient_psid"] = recipient_psid
+    if customer_name:
+        command["customer_name"] = customer_name
     if image_base64:
         command["image_base64"] = image_base64
     elif image_path and os.path.exists(image_path):
@@ -235,6 +239,7 @@ async def send_via_external_server(
     image_path: str | None = None,
     page_id: str | None = None,
     recipient_psid: str | None = None,
+    customer_name: str | None = None,
     bill_id: str | None = None,
     timeout: int = 30,
     server_url: str = "ws://localhost:8765",
@@ -255,6 +260,8 @@ async def send_via_external_server(
         payload["page_id"] = page_id
     if recipient_psid:
         payload["recipient_psid"] = recipient_psid
+    if customer_name:
+        payload["customer_name"] = customer_name
     if image_path and os.path.exists(image_path):
         with open(image_path, "rb") as f:
             payload["image_base64"] = "data:image/png;base64," + base64.b64encode(f.read()).decode()

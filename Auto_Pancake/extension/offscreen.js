@@ -54,6 +54,7 @@ function connect() {
           image_base64: msg.image_base64,
           page_id: msg.page_id,
           recipient_psid: msg.recipient_psid,
+          customer_name: msg.customer_name,
         },
       });
 
